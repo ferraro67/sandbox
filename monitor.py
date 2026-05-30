@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
 Craigslist musical instrument monitor for zip code 80534 (Greeley, CO area).
-Polls RSS feeds for new listings and alerts on anything not seen before.
+Uses python-craigslist to search the musical instruments category.
 """
 
 import argparse
-import gzip
 import json
 import time
-import urllib.parse
-import urllib.request
-import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
+
+try:
+    from craigslist import CraigslistForSale
+except ImportError:
+    print("Missing dependency. Install it with:\n  pip install python-craigslist")
+    raise SystemExit(1)
 
 # Craigslist sites that cover zip 80534 (Greeley, CO)
 CRAIGSLIST_SITES = ["denver", "boulder", "fortcollins"]
@@ -26,62 +28,14 @@ SEARCH_TERMS = [
     "effects pedal",
 ]
 
-# Craigslist musical instruments category = "msa"
+# Musical instruments category
 CATEGORY = "msa"
 
+# 80534 is ~50 miles from Denver/Boulder/Fort Collins — search within 50 miles of zip
+ZIP_CODE = "80534"
+SEARCH_RADIUS_MILES = 50
+
 SEEN_FILE = Path(__file__).parent / ".seen_listings.json"
-
-
-def build_rss_url(site: str, query: str) -> str:
-    q = urllib.parse.quote_plus(query)
-    return f"https://{site}.craigslist.org/search/{CATEGORY}?query={q}&sort=date&format=rss"
-
-
-def fetch_listings(url: str) -> list[dict]:
-    try:
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Accept-Encoding": "gzip, deflate, br",
-            "Connection": "keep-alive",
-        })
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read()
-            if resp.info().get("Content-Encoding") == "gzip":
-                data = gzip.decompress(raw)
-            else:
-                data = raw
-    except Exception as e:
-        print(f"  [warn] fetch failed for {url}: {e}")
-        return []
-
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError as e:
-        print(f"  [warn] XML parse error for {url}: {e}")
-        return []
-
-    listings = []
-    channel = root.find("channel")
-    if channel is None:
-        return []
-
-    for item in channel.findall("item"):
-        title_el = item.find("title")
-        link_el = item.find("link")
-        desc_el = item.find("description")
-        date_el = item.find("pubDate")
-
-        title = title_el.text.strip() if title_el is not None and title_el.text else ""
-        link = link_el.text.strip() if link_el is not None and link_el.text else ""
-        desc = desc_el.text.strip() if desc_el is not None and desc_el.text else ""
-        date = date_el.text.strip() if date_el is not None and date_el.text else ""
-
-        if link:
-            listings.append({"title": title, "link": link, "desc": desc, "date": date})
-
-    return listings
 
 
 def load_seen() -> set[str]:
@@ -97,39 +51,54 @@ def save_seen(seen: set[str]) -> None:
     SEEN_FILE.write_text(json.dumps(sorted(seen)))
 
 
-def print_listing(listing: dict, term: str, site: str) -> None:
+def print_listing(result: dict, term: str, site: str) -> None:
     print(f"\n{'='*60}")
     print(f"  NEW LISTING  [{term}] on {site}.craigslist.org")
-    print(f"  Title : {listing['title']}")
-    print(f"  Date  : {listing['date']}")
-    print(f"  Link  : {listing['link']}")
-    if listing["desc"]:
-        snippet = listing["desc"][:120].replace("\n", " ")
-        print(f"  Desc  : {snippet}...")
+    print(f"  Title : {result.get('name', '')}")
+    print(f"  Price : {result.get('price', 'n/a')}")
+    print(f"  Date  : {result.get('datetime', '')}")
+    print(f"  Where : {result.get('where', '')}")
+    print(f"  Link  : {result.get('url', '')}")
     print(f"{'='*60}")
 
 
-def run_once(seen: set[str], verbose: bool = False) -> set[str]:
+def fetch_new_listings(seen: set[str], verbose: bool) -> tuple[set[str], int]:
     new_count = 0
     for site in CRAIGSLIST_SITES:
         for term in SEARCH_TERMS:
-            url = build_rss_url(site, term)
             if verbose:
                 print(f"  Checking {site} / '{term}' ...")
-            listings = fetch_listings(url)
-            for listing in listings:
-                link = listing["link"]
-                if link not in seen:
-                    seen.add(link)
-                    print_listing(listing, term, site)
-                    new_count += 1
-            time.sleep(0.5)  # be polite to craigslist
+            try:
+                cl = CraigslistForSale(
+                    site=site,
+                    category=CATEGORY,
+                    filters={
+                        "query": term,
+                        "zip_code": ZIP_CODE,
+                        "search_distance": SEARCH_RADIUS_MILES,
+                        "sort_by": "newest",
+                    },
+                )
+                for result in cl.get_results(sort_by="newest", geotagged=False, include_details=False):
+                    url = result.get("url", "")
+                    if url and url not in seen:
+                        seen.add(url)
+                        print_listing(result, term, site)
+                        new_count += 1
+            except Exception as e:
+                print(f"  [warn] search failed for {site} / '{term}': {e}")
+            time.sleep(1)  # be polite to craigslist
 
+    return seen, new_count
+
+
+def run_once(seen: set[str], verbose: bool = False) -> set[str]:
+    seen, new_count = fetch_new_listings(seen, verbose)
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if new_count == 0:
-        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] No new listings found.")
+        print(f"[{ts}] No new listings found.")
     else:
-        print(f"\n[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Found {new_count} new listing(s).")
-
+        print(f"\n[{ts}] Found {new_count} new listing(s).")
     return seen
 
 
@@ -137,7 +106,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Monitor Craigslist musical instruments near 80534")
     parser.add_argument("--interval", type=int, default=15, help="Poll interval in minutes (default: 15)")
     parser.add_argument("--once", action="store_true", help="Run once and exit")
-    parser.add_argument("--verbose", action="store_true", help="Show each URL being checked")
+    parser.add_argument("--verbose", action="store_true", help="Show each search being performed")
     parser.add_argument("--reset", action="store_true", help="Clear seen listings and start fresh")
     args = parser.parse_args()
 
@@ -148,7 +117,7 @@ def main() -> None:
     seen = load_seen()
     print(f"Loaded {len(seen)} previously seen listing(s).")
     print(f"Monitoring: {', '.join(SEARCH_TERMS)}")
-    print(f"Sites: {', '.join(CRAIGSLIST_SITES)}")
+    print(f"Sites: {', '.join(CRAIGSLIST_SITES)} (within {SEARCH_RADIUS_MILES} miles of {ZIP_CODE})")
 
     if args.once:
         seen = run_once(seen, verbose=args.verbose)
