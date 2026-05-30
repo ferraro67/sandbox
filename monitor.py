@@ -33,7 +33,7 @@ SEEN_FILE = Path(__file__).parent / ".seen_listings.json"
 
 def build_rss_url(site: str, query: str) -> str:
     q = urllib.parse.quote_plus(query)
-    return f"https://{site}.craigslist.org/search/{CATEGORY}/index.rss?query={q}&sort=date"
+    return f"https://{site}.craigslist.org/search/{CATEGORY}?query={q}&sort=date&format=rss"
 
 
 def fetch_listings(url: str) -> list[dict]:
